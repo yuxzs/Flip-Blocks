@@ -4,17 +4,17 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { WebSocketServer, WebSocket } = require('ws');
-const { Game } = require('../docs/game-core.js');
+const { Match } = require('../docs/match.js');
 
 // A server owns one two-player room. Clients send actions, never board state.
 function createServer({ heartbeatMs = 5000 } = {}) {
-  const game = new Game();
-  const players = [null, null], fast = [false, false], fastUntil = [0, 0];
-  const ready = [false, false];
-  let revision = 0;
+  const match = new Match();
+  const players = [null, null];
   const assets = new Map([
     ['/', ['index.html', 'text/html']], ['/index.html', ['index.html', 'text/html']],
     ['/game.js', ['game.js', 'text/javascript']], ['/game-core.js', ['game-core.js', 'text/javascript']],
+    ['/match.js', ['match.js', 'text/javascript']], ['/peer-network.js', ['peer-network.js', 'text/javascript']],
+    ['/vendor/peerjs.min.js', ['vendor/peerjs.min.js', 'text/javascript']],
     ['/network.js', ['network.js', 'text/javascript']], ['/style.css', ['style.css', 'text/css']],
     ['/favicon.svg', ['favicon.svg', 'image/svg+xml']]
   ]);
@@ -46,10 +46,9 @@ function createServer({ heartbeatMs = 5000 } = {}) {
     }
   }
   function broadcast() {
-    const data = { type: 'state', revision: ++revision, game, connected: players.map(Boolean), ready };
+    const data = match.snapshot();
     for (const ws of players) send(ws, data);
   }
-  function stopInput() { fast.fill(false); fastUntil.fill(0); }
   wss.on('connection', ws => {
     ws.owner = -1; ws.alive = true; ws.messages = 0; ws.windowStart = Date.now();
     const joinTimer = setTimeout(() => { if (ws.owner === -1) ws.close(1008, 'Join timeout'); }, 10000);
@@ -66,54 +65,33 @@ function createServer({ heartbeatMs = 5000 } = {}) {
         const owner = msg.role === 'host' ? 0 : 1;
         const error = players[owner] ? '房間已有人，請稍後再試。' : owner === 1 && !players[0] ? '尚無房主，請先建立房間。' : '';
         if (error) { send(ws, { type: 'error', message: error }); ws.close(1008); return; }
-        if (owner === 0) { game.reset(msg.color === 2 ? 2 : 1); game.state = 'ready'; ready.fill(false); }
-        players[owner] = ws; ws.owner = owner; ready[owner] = false; clearTimeout(joinTimer);
+        match.join(owner, msg.color);
+        players[owner] = ws; ws.owner = owner; clearTimeout(joinTimer);
         send(ws, { type: 'joined', owner }); broadcast(); return;
       }
       const owner = ws.owner;
       if (players[owner] !== ws) return;
-      if (msg.type === 'ready' && game.state === 'ready') ready[owner] = !ready[owner];
-      else if (msg.type === 'color' && owner === 0 && game.state === 'ready' && [1, 2].includes(msg.color)) {
-        game.reset(msg.color); game.state = 'ready'; ready.fill(false);
-      } else if (msg.type === 'start' && owner === 0 && game.state === 'ready' && players.every(Boolean) && ready.every(Boolean)) {
-        game.reset(game.sides[0].color); stopInput();
-      } else if (msg.type === 'restart' && owner === 0 && game.state !== 'ready') {
-        game.reset(game.sides[0].color); game.state = 'ready'; ready.fill(false); stopInput();
-      } else if (msg.type === 'pause' && game.state === 'playing') { game.pause(); stopInput(); }
-      else if (msg.type === 'resume' && game.state === 'paused' && players.every(Boolean)) { game.pause(); stopInput(); }
-      else if (msg.type === 'input' && game.state === 'playing') {
-        // Ignore any owner supplied by the client; its socket determines its side.
-        if (msg.action === 'left') game.move(owner, -1);
-        else if (msg.action === 'right') game.move(owner, 1);
-        else if (msg.action === 'rotate') game.rotate(owner);
-        else if (msg.action === 'drop') game.step(owner, true);
-        else if (msg.action === 'step') game.step(owner);
-        else if (msg.action === 'soft' && typeof msg.down === 'boolean') {
-          fast[owner] = msg.down; fastUntil[owner] = Date.now() + 1500;
-        } else return;
-      } else return;
+      if (!match.receive(owner, msg)) return;
       broadcast();
     });
     ws.on('close', () => {
       clearTimeout(joinTimer);
       if (ws.owner < 0 || players[ws.owner] !== ws) return;
-      players[ws.owner] = null; ready.fill(false); stopInput();
+      players[ws.owner] = null; match.leave(ws.owner);
       if (ws.owner === 0) {
         const guest = players[1]; players[1] = null;
         send(guest, { type: 'error', message: '房主已離開，請重新加入或建立房間。' });
         guest?.close(1000);
-        game.state = 'ready';
       } else {
         // Preserve the board for review; starting again needs a new ready check.
-        game.state = 'ready'; broadcast();
+        broadcast();
       }
     });
   });
   let lastTick = performance.now();
   const tick = setInterval(() => {
     const now = performance.now(), dt = (now - lastTick) / 1000; lastTick = now;
-    for (let i = 0; i < 2; i++) if (Date.now() > fastUntil[i]) fast[i] = false;
-    if (game.state === 'playing') { game.tick(dt, fast); broadcast(); }
+    if (match.tick(dt)) broadcast();
   }, 50);
   const heartbeat = setInterval(() => {
     for (const ws of wss.clients) {

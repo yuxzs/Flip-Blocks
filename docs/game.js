@@ -5,21 +5,24 @@
   const board=$('board'), tiles=[], held=new Set(), pointerHolds=new Map();
   let lastTime=0, previousState='', previousQueues='', previousLocks=0;
   let softSent=false, softAt=0, wasNetwork=false;
-  const network=new FlipNetwork.Connection(networkChanged, snapshot=>{
-    Object.assign(game,snapshot); render();
-  });
+  const applySnapshot=snapshot=>{Object.assign(game,snapshot);render();};
+  let network=new FlipPeer.PeerConnection(networkChanged,applySnapshot);
   function networkChanged() {
     if(wasNetwork&&!network.active) {clearInput();game.state='ready';}
     wasNetwork=network.active;
     const joined=network.owner!==null, both=network.connected.every(Boolean);
-    $('mode-label').textContent=network.active?'區域網路對戰':'同機雙人對戰';
+    $('mode-label').textContent=network.active?(network.kind==='peer'?'網頁連線對戰':'IP 主機對戰'):'同機雙人對戰';
+    $('network-mode').disabled=network.active;
+    $('join-room').disabled=network.active;$('room-code').disabled=network.active;
+    $('room-share').hidden=!(network.kind==='peer'&&network.owner===0);
+    $('room-display').value=network.room||'';
     $('host').disabled=network.active;$('join').disabled=network.active;
     $('join-ip').disabled=network.active;$('server-address').disabled=network.active;
     $('leave').hidden=!network.active;$('ready').hidden=!joined||game.state!=='ready';
     $('ready').textContent=network.ready[network.owner]?'取消準備':'我準備好了';
     $('network-status').textContent=network.message||(joined?
       `你是玩家${network.owner+1} · ${both?'雙方已連線':'等待玩家二加入'} · P1 ${network.ready[0]?'已準備':'未準備'} / P2 ${network.ready[1]?'已準備':'未準備'}`:
-      '尚未連線。每個主機提供一間雙人房。');
+      ($('network-mode').value==='peer'?'尚未連線。建立房間或輸入朋友的房號。':'IP 模式需要另開主機，GitHub Pages 本身不提供對戰主機。'));
     for(let owner=0;owner<2;owner++) {
       const panel=document.querySelector(owner===0?'.player-one':'.player-two');
       panel.classList.toggle('remote',joined&&owner!==network.owner);
@@ -28,13 +31,29 @@
     render();
   }
   function connect(role) {
-    clearInput();game.state='ready';
-    $('network-panel').open=true;
-    if(!['http:','https:'].includes(location.protocol)) {
-      network.message='請先執行 npm start，開啟 http://localhost:8787 建立房間；朋友可在上方輸入主機 IP。';networkChanged();return;
+    clearInput();game.state='ready';$('network-panel').open=true;
+    const peerMode=$('network-mode').value==='peer';
+    if(!peerMode&&(!['http:','https:'].includes(location.protocol)||location.hostname.endsWith('.github.io'))) {
+      network.message='這裡是靜態遊戲頁面。免安裝對戰請選「網頁房號」；IP 模式請先啟動主機，再使用上方 IP 欄前往主機網址。';networkChanged();return;
     }
-    network.connect(role,Number(document.querySelector('input[name="color"]:checked').value));
+    network.leave();
+    network=peerMode?new FlipPeer.PeerConnection(networkChanged,applySnapshot):new FlipNetwork.Connection(networkChanged,applySnapshot);
+    network.connect(role,Number(document.querySelector('input[name="color"]:checked').value),$('room-code').value);
   }
+  function selectMode() {
+    const peerMode=$('network-mode').value==='peer';
+    $('peer-setup').hidden=!peerMode;$('ip-setup').hidden=peerMode;$('join').hidden=peerMode;
+    $('host').textContent=peerMode?'建立網頁房間（玩家一）':'建立 IP 房間（玩家一）';
+    network.message='';networkChanged();
+  }
+  $('network-mode').addEventListener('change',selectMode);
+  $('room-form').addEventListener('submit',event=>{event.preventDefault();connect('guest');});
+  $('copy-invite').addEventListener('click',async()=>{
+    const url=new URL(location.href);url.search='';url.hash=new URLSearchParams({room:network.room}).toString();
+    $('invite-link').value=url.href;
+    try {await navigator.clipboard.writeText(url.href);$('copy-status').textContent='邀請連結已複製';}
+    catch {$('invite-link').hidden=false;$('invite-link').focus();$('invite-link').select();$('copy-status').textContent='請複製下方已選取的連結';}
+  });
   $('host').addEventListener('click',()=>connect('host'));
   $('join').addEventListener('click',()=>connect('guest'));
   $('ready').addEventListener('click',()=>network.send({type:'ready'}));
@@ -47,7 +66,7 @@
       else {url.searchParams.set('join','1');location.assign(url.href);}
     } catch(error) {network.message=error.message;networkChanged();}
   });
-  if(['http:','https:'].includes(location.protocol)) $('server-address').value=location.origin;
+  if(['http:','https:'].includes(location.protocol)&&!location.hostname.endsWith('.github.io')) $('server-address').value=location.origin;
   function owns(owner) {return !network.active||network.owner===owner;}
   function sendSoft(down) {
     if(!network.active) return;
@@ -154,16 +173,17 @@
       $('overlay-description').textContent=`${colorName(game.sides[winner].color).slice(0,2)}佔領 ${score}% 領地・用時 ${$('clock').textContent}`;
       $('start').innerHTML='再戰一局 <span>↗</span>';$('overlay-note').textContent='或按「新對局」重新選色';
       $('match-status').textContent=`玩家${winner===0?'一':'二'}獲勝！`;clearInput();$('start').focus({preventScroll:true});
-    } else {clearInput();$('match-status').textContent='對戰進行中';if(!document.hidden) board.focus({preventScroll:true});}
+    } else {clearInput();$('match-status').textContent='對戰進行中';if(network.active) $('network-panel').open=false;if(!document.hidden) board.focus({preventScroll:true});}
     if(network.active) {
       $('ready').hidden=network.owner===null||!ready;
       if(ready) {
+        $('network-panel').open=true;
         clearInput();
         $('overlay-title').textContent=network.owner===null?'正在連線…':'連線房間';
-        $('overlay-description').textContent=network.connected.every(Boolean)?'雙方按「我準備好了」，再由房主開始。':'等待對手加入。將主機 IP 告訴朋友。';
+        $('overlay-description').textContent=network.connected.every(Boolean)?'雙方按「我準備好了」，再由房主開始。':'等待對手加入。將上方房號或主機 IP 告訴朋友。';
         $('start').textContent='房主開始對戰';
         $('start').disabled=network.owner!==0||!network.connected.every(Boolean)||!network.ready.every(Boolean);
-        $('overlay-note').textContent='準備按鈕位於上方「區域網路 / IP 連線對戰」';
+        $('overlay-note').textContent='準備按鈕位於上方「連線對戰」';
         $('match-status').textContent='等待雙方準備';
       } else if(over) {
         $('start').textContent=network.owner===0?'再戰 / 重新準備':'等待房主開啟新對局';
@@ -182,7 +202,7 @@
     const binding=keys[event.code];
     if(!binding||game.state!=='playing'||event.ctrlKey||event.metaKey||event.altKey) return;
     // Keep ordinary keyboard activation for focused UI buttons.
-    if(event.target.closest('button,input,a')) return;
+    if(event.target.closest('button,input,select,textarea,a')) return;
     event.preventDefault();
     if(event.repeat) return;
     held.add(event.code);
@@ -238,5 +258,14 @@
   }
   window.addEventListener('pagehide',()=>network.leave());
   render();requestAnimationFrame(frame);
-  if(new URLSearchParams(location.search).get('join')==='1') connect('guest');
+  selectMode();
+  function readInvitation() {
+    if(network.active) return;
+    const invitedRoom=new URLSearchParams(location.hash.slice(1)).get('room');
+    if(!invitedRoom) return;
+    $('network-mode').value='peer';selectMode();$('room-code').value=invitedRoom.slice(0,16);
+    $('network-panel').open=true;network.message='朋友邀請你加入房間。按「加入房間」即可連線。';networkChanged();
+  }
+  window.addEventListener('hashchange',readInvitation);readInvitation();
+  if(new URLSearchParams(location.search).get('join')==='1') {$('network-mode').value='server';selectMode();connect('guest');}
 })();
